@@ -17,6 +17,16 @@ type adbDevice struct {
 	transportID string
 }
 
+func (device adbDevice) selectorArgs() []string {
+	if device.transportID != "" {
+		return []string{"-t", device.transportID}
+	}
+	if device.serial != "" {
+		return []string{"-s", device.serial}
+	}
+	return nil
+}
+
 func (device adbDevice) label() string {
 	label := device.serial
 	if device.model != "" {
@@ -36,9 +46,9 @@ type deviceScan struct {
 
 func scanDeviceInfo(ctx context.Context, previous adbDevice) (deviceScan, error) {
 	result := deviceScan{selectedIndex: -1}
-	adb, err := exec.LookPath("adb")
+	adb, err := findADB()
 	if err != nil {
-		return result, errors.New("未找到 adb，请将 Android Platform-Tools 加入 PATH。")
+		return result, err
 	}
 
 	listing, err := runADB(ctx, adb, "devices", "-l")
@@ -51,6 +61,14 @@ func scanDeviceInfo(ctx context.Context, previous adbDevice) (deviceScan, error)
 		result.info, err = readDeviceInfo(ctx, adb, result.devices[result.selectedIndex])
 	}
 	return result, err
+}
+
+func findADB() (string, error) {
+	adb, err := exec.LookPath("adb")
+	if err != nil {
+		return "", errors.New("未找到 adb，请将 Android Platform-Tools 加入 PATH。")
+	}
+	return adb, nil
 }
 
 func parseADBDevices(listing string) []adbDevice {
@@ -98,10 +116,6 @@ func readDeviceInfo(ctx context.Context, adb string, device adbDevice) (string, 
 	default:
 		return "", fmt.Errorf("所选设备当前无法读取，ADB 状态为 %q。", device.state)
 	}
-	selector, target := "-s", device.serial
-	if device.transportID != "" {
-		selector, target = "-t", device.transportID
-	}
 
 	fields := []struct {
 		label string
@@ -112,16 +126,26 @@ func readDeviceInfo(ctx context.Context, adb string, device adbDevice) (string, 
 		{"HarmonyOS 版本", []string{"getprop", "hw_sc.build.platform.version"}},
 		{"系统构建号", []string{"getprop", "ro.build.display.id"}},
 		{"内核版本", []string{"uname", "-r"}},
+		{"Futex PI", []string{"sh", "-c", "zcat /proc/config.gz 2>/dev/null | grep CONFIG_FUTEX_PI || true"}},
 	}
 	lines := []string{"序列号  " + device.serial}
 	for _, field := range fields {
-		args := append([]string{selector, target, "shell"}, field.args...)
+		args := append(device.selectorArgs(), "shell")
+		args = append(args, field.args...)
 		value, err := runADB(ctx, adb, args...)
 		if err != nil {
-			return "", fmt.Errorf("读取%s失败。\n%w", field.label, err)
+			if field.label == "Futex PI" {
+				value = "未直接从 /proc/config.gz 读出"
+			} else {
+				return "", fmt.Errorf("读取%s失败。\n%w", field.label, err)
+			}
 		}
 		if value == "" {
-			value = "未提供"
+			if field.label == "Futex PI" {
+				value = "未在 /proc/config.gz 中检出"
+			} else {
+				value = "未提供"
+			}
 		}
 		lines = append(lines, field.label+"  "+value)
 	}

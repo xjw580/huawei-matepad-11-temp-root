@@ -10,18 +10,97 @@ import (
 	"time"
 )
 
-func readDeviceInfo(ctx context.Context) (string, error) {
+type adbDevice struct {
+	serial      string
+	state       string
+	model       string
+	transportID string
+}
+
+func (device adbDevice) label() string {
+	label := device.serial
+	if device.model != "" {
+		label = device.model + "（" + device.serial + "）"
+	}
+	if device.state != "device" {
+		label += " [" + device.state + "]"
+	}
+	return label
+}
+
+type deviceScan struct {
+	devices       []adbDevice
+	selectedIndex int
+	info          string
+}
+
+func scanDeviceInfo(ctx context.Context, previous adbDevice) (deviceScan, error) {
+	result := deviceScan{selectedIndex: -1}
 	adb, err := exec.LookPath("adb")
 	if err != nil {
-		return "", errors.New("未找到 adb，请将 Android Platform-Tools 加入 PATH。")
+		return result, errors.New("未找到 adb，请将 Android Platform-Tools 加入 PATH。")
 	}
 
-	serial, err := runADB(ctx, adb, "-d", "get-serialno")
+	listing, err := runADB(ctx, adb, "devices", "-l")
 	if err != nil {
-		return "", fmt.Errorf("请连接一台 USB 设备并确认设备上的调试授权。\n%w", err)
+		return result, fmt.Errorf("无法获取 ADB 设备列表。\n%w", err)
 	}
-	if serial == "" || serial == "unknown" {
-		return "", errors.New("无法读取设备序列号，请检查 USB 调试连接。")
+	result.devices = parseADBDevices(listing)
+	result.selectedIndex = selectedDeviceIndex(result.devices, previous)
+	if result.selectedIndex >= 0 {
+		result.info, err = readDeviceInfo(ctx, adb, result.devices[result.selectedIndex])
+	}
+	return result, err
+}
+
+func parseADBDevices(listing string) []adbDevice {
+	_, rows, _ := strings.Cut(listing, "List of devices attached")
+	var devices []adbDevice
+	for _, line := range strings.Split(rows, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		device := adbDevice{serial: fields[0], state: fields[1]}
+		for _, field := range fields[2:] {
+			key, value, _ := strings.Cut(field, ":")
+			switch key {
+			case "model":
+				device.model = value
+			case "transport_id":
+				device.transportID = value
+			}
+		}
+		devices = append(devices, device)
+	}
+	return devices
+}
+
+func selectedDeviceIndex(devices []adbDevice, previous adbDevice) int {
+	for i, device := range devices {
+		if device.serial == previous.serial && device.transportID == previous.transportID {
+			return i
+		}
+	}
+	if len(devices) == 1 && previous.serial == "" {
+		return 0
+	}
+	return -1
+}
+
+func readDeviceInfo(ctx context.Context, adb string, device adbDevice) (string, error) {
+	switch device.state {
+	case "device":
+	case "unauthorized":
+		return "", errors.New("请在所选设备上确认 USB 调试授权后刷新。")
+	case "offline":
+		return "", errors.New("所选设备处于离线状态，请重新连接后刷新。")
+	default:
+		return "", fmt.Errorf("所选设备当前无法读取，ADB 状态为 %q。", device.state)
+	}
+	selector, target := "-s", device.serial
+	if device.transportID != "" {
+		selector, target = "-t", device.transportID
 	}
 
 	fields := []struct {
@@ -34,9 +113,9 @@ func readDeviceInfo(ctx context.Context) (string, error) {
 		{"系统构建号", []string{"getprop", "ro.build.display.id"}},
 		{"内核版本", []string{"uname", "-r"}},
 	}
-	lines := []string{"序列号  " + serial}
+	lines := []string{"序列号  " + device.serial}
 	for _, field := range fields {
-		args := append([]string{"-s", serial, "shell"}, field.args...)
+		args := append([]string{selector, target, "shell"}, field.args...)
 		value, err := runADB(ctx, adb, args...)
 		if err != nil {
 			return "", fmt.Errorf("读取%s失败。\n%w", field.label, err)
